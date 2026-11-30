@@ -118,8 +118,9 @@ you to run a `!` command, unless the session delivered its report that turn
 carries `needsInputReason: "question"` and `needsInputNote`; a permission prompt
 or menu is `needsInputReason: "permission"`.
 
-When a session has held `question` for about 15 seconds the API types a single
-`[cc-notice]` line into the supervisor's terminal. Sessions that stop together
+When a session has held `question` for about 15 seconds the API delivers a single
+`[cc-notice]` line to the supervisor's terminal (see "Delivery to the
+supervisor"). Sessions that stop together
 share one line (at most 5 named, then a count), lines are at least a minute
 apart, and each session is announced once per question. A marker file under the
 jobs dir records which of the session's messages the announced question came
@@ -141,8 +142,8 @@ putting the report in the session's final output as `UNDELIVERED to <name>:`).
 The auto mode classifier sometimes denies a session's `SendMessage`, and a
 session that obeys the denial just stops. So the API server watches each
 interactive job: when its session goes idle (or the job is closed while idle)
-without a report having reached the supervisor, it types a one-line relay of
-the session's last message into the supervisor's terminal. The relay is capped
+without a report having reached the supervisor, it delivers a one-line relay of
+the session's last message to the supervisor's terminal. The relay is capped
 at a few hundred characters, labelled as automated, and sent at most once per
 job; `needs_input` and still-working jobs are never relayed (a session waiting on a
 reply is relayed if it is closed, its last chance).
@@ -158,6 +159,26 @@ question is on screen, and skips if it isn't running. Before pasting, the
 sender must create an exclusive per-job claim file, so a second API instance or
 a restart can't send it again; the outcome is also stored with the job's
 metadata.
+
+### Delivery to the supervisor
+
+Status notices (`connection_error`, `question`) and report relays reach the
+supervisor the same way, through `api/lib/supervisor-input.js`: one sanitized
+line, only while her terminal is at an empty chat prompt, put in with a tmux
+bracketed paste and the Enter in a single tmux call. It is not typed with
+`send-keys -l`: Claude Code's TUI treats a long burst of typed characters as a
+paste and swallows the Enter that follows in the same burst, so a ~350-character
+notice sat unsent in her input box. Afterwards the sender looks at the screen
+again. If the line is still in the input box it presses Ctrl+C, only when the
+box holds exactly that line (a draft the user has typed is never cleared), and
+counts the delivery as failed: a notice then retries on the next poll, up to
+the usual give-up, and a relay is marked `failed`. A line that was taken but
+cannot be confirmed (the check itself failed) counts as delivered, so nothing
+is sent twice. The terminal is used because it is the route the server can
+confirm. Claude Code's documented push route (Channels, a research preview)
+needs an MCP server, and a `Monitor` tail of a file can wake an idle session but
+needs her to arm it, lapses within 30 minutes and cannot report that anything
+arrived.
 
 ## Brain View
 

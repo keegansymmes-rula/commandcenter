@@ -1,0 +1,115 @@
+// The one way Command Center puts a line into the supervisor's Claude Code
+// prompt, for both status notices and report relays. tmux and the clock are
+// injected, like the relay's deps, so the tests can script the screen.
+//
+// Why a bracketed paste and not `send-keys -l`: Claude Code's TUI treats a
+// burst of typed characters as a paste, and an Enter that arrives in the same
+// burst is swallowed with it. Reproduced against a scratch `claude` session
+// (v2.1.280): a ~350-character line typed with `send-keys -l <text> ; send-keys
+// Enter` stayed in the input box 5 times out of 5 (a 37-character line
+// submitted every time), while `paste-buffer -p` plus Enter in one tmux call
+// submitted 8 out of 8. pearl-speak.js gets away with typing because its Enter
+// is a separate process, a few milliseconds behind.
+//
+// Callers check the screen first (an empty, framed chat prompt). This checks it
+// again afterwards, because nothing in tmux says whether the TUI took the line.
+
+import { inputBoxText } from "./pane.js";
+
+// A line is one plain row: a newline would submit half of it, and an ESC could
+// carry a bracketed-paste end marker. Longer text is collapsed by the TUI into
+// a `[Pasted text #1]` placeholder, which can no longer be compared with it.
+const MAX_LINE_CHARS = 1000;
+const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/;
+const PASTE_PLACEHOLDER = /^\[Pasted text #\d+/;
+
+// Waits between looks at the screen. Measured in the same scratch session: the
+// pasted text is drawn within ~60ms and submitted by ~100ms, but the very first
+// frame (~20ms) still shows an empty box, so the first look must not be earlier
+// than this. About two seconds in total, then the line counts as stuck.
+const SETTLE_WAITS_MS = [250, 250, 500, 500, 500];
+const AFTER_CLEAR_WAIT_MS = 150;
+
+const squash = (text) => text.replace(/\s+/g, "");
+
+// Blocks the thread: the job poll that sends notices is synchronous, and every
+// tmux call it makes already blocks the same way.
+export function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+// "stuck": our text is still in the input box (the whole box, or its collapsed
+// placeholder). "submitted": the box no longer holds it and it shows above in
+// the conversation. "unclear": neither, e.g. the first frame has not been drawn,
+// or the conversation has scrolled past it.
+function classify(pane, message) {
+  const boxText = inputBoxText(pane);
+  if (boxText !== null && (squash(boxText) === squash(message) || PASTE_PLACEHOLDER.test(boxText))) {
+    return "stuck";
+  }
+  return squash(pane).includes(squash(message).slice(0, 40)) ? "submitted" : "unclear";
+}
+
+function look(message, { session, tmux }) {
+  return classify(tmux(["capture-pane", "-t", session, "-p"]), message);
+}
+
+// Ctrl+C empties a non-empty input box (an empty one it only arms an exit, which
+// is why this runs only after a look found our text there). Anything that is not
+// exactly our text, such as a draft the user started in the meantime, is left
+// alone, so a clear never removes more than was typed.
+function clearOurText(message, deps) {
+  if (look(message, deps) !== "stuck") return;
+  deps.tmux(["send-keys", "-t", deps.session, "C-c"]);
+  deps.sleep(AFTER_CLEAR_WAIT_MS);
+  if (look(message, deps) === "stuck") deps.log?.("supervisor input: could not clear the undelivered line");
+}
+
+// Returns true once the TUI has taken the line, false when it was left in the
+// input box (it is cleared again, so the caller may retry from an empty
+// prompt). Throws when tmux fails or the line is not a plain single row.
+export function deliverLine(message, deps) {
+  const { session, tmux, sleep } = deps;
+  if (typeof message !== "string" || message === "" || message.length > MAX_LINE_CHARS || CONTROL_CHARS.test(message)) {
+    throw new Error(`a supervisor line must be one plain row of 1-${MAX_LINE_CHARS} characters`);
+  }
+
+  const buffer = `ccsupervisor-${process.pid}`;
+  tmux(["load-buffer", "-b", buffer, "-"], { input: message });
+  try {
+    // One tmux invocation, so nothing can interleave between paste and submit.
+    tmux(["paste-buffer", "-p", "-d", "-b", buffer, "-t", session, ";", "send-keys", "-t", session, "Enter"]);
+  } catch (err) {
+    // -d only deletes the buffer after a paste, and a paste that went through
+    // before the Enter failed has left the line in the box.
+    try {
+      tmux(["delete-buffer", "-b", buffer]);
+    } catch {
+      // Already gone.
+    }
+    try {
+      clearOurText(message, deps);
+    } catch {
+      // The session itself is probably what failed; the original error says so.
+    }
+    throw err;
+  }
+
+  let state = "unclear";
+  for (const wait of SETTLE_WAITS_MS) {
+    sleep(wait);
+    try {
+      state = look(message, deps);
+    } catch (err) {
+      // The line went in; only the check failed. Resending could double it.
+      deps.log?.(`supervisor input: could not confirm delivery: ${err.message}`);
+      return true;
+    }
+    if (state === "submitted") return true;
+  }
+  if (state !== "stuck") return true;
+
+  deps.log?.("supervisor input: the line stayed in the input box, so it was cleared and counts as not delivered");
+  clearOurText(message, deps);
+  return false;
+}

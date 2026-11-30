@@ -39,6 +39,18 @@ export function chatPromptIsEmpty(paneText) {
   return lines.slice(block.prompt + 1, block.bottom).every((line) => line.trim() === "");
 }
 
+// What is typed in the framed input box, rows joined with spaces (a long line
+// wraps onto continuation rows), or null when there is no input box on screen.
+export function inputBoxText(paneText) {
+  const lines = paneText.split("\n");
+  const block = inputBlock(lines);
+  if (block === null) return null;
+  return [lines[block.prompt].slice(1), ...lines.slice(block.prompt + 1, block.bottom)]
+    .map((line) => line.trim())
+    .filter((line) => line !== "")
+    .join(" ");
+}
+
 export const CONNECTION_ERROR_TEXT = "API Error: Connection lost mid-response";
 
 // The wording of Claude Code's permission and confirmation dialogs ("Do you

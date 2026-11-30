@@ -23,6 +23,10 @@ See README.md for setup, architecture, and feature docs.
   the `/api/memory` routes. It must stay local-only (fixed child env, pinned
   embedding provider, blanked `OPENAI_API_KEY`). Not an MCP server: the
   org's managed MCP policy blocks unapproved servers.
+- `api/lib/supervisor-input.js` — the one way a notice or relay line reaches
+  Pearl's prompt: bracketed paste plus Enter in one tmux call, then a check
+  that the box emptied. Never type a long line with `send-keys -l`: Claude
+  Code's TUI reads the burst as a paste and swallows the Enter after it.
 - `api/pearl-speak.js` — Pearl's Stop-hook speech and push-to-talk input
 - `api/lib/` — Jira client (`jira.js`), lifecycle labels (`labels.js`,
   canonical), config/env loading, PR and Slack helpers
