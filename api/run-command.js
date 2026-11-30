@@ -42,6 +42,7 @@ import {
   relayIfUndelivered,
   TMUX_TIMEOUT_MS,
 } from "./lib/report-relay.js";
+import { deliverLine, sleepSync } from "./lib/supervisor-input.js";
 
 const MAX_LOG_CHARS = 100_000;
 const SESSION_PREFIX = "ccenter-";
@@ -389,23 +390,31 @@ function supervisorState() {
   }
 }
 
-// Types into the supervisor's terminal, which pearl.js deliberately avoids
-// for driving her (a TUI can't be typed into blind). It is acceptable here
-// because supervisorState() has just confirmed she is at an empty prompt, and
-// the text is a single sanitized line. A bracketed paste plus Enter in one tmux
-// invocation, so nothing can interleave between the paste and the submit.
-function deliverToSupervisor(message) {
-  const buffer = `ccrelay-${process.pid}`;
-  execFileSync("tmux", ["load-buffer", "-b", buffer, "-"], {
-    input: message,
-    stdio: ["pipe", "ignore", "ignore"],
+function runTmux(args, { input } = {}) {
+  return execFileSync("tmux", args, {
+    encoding: "utf-8",
+    input,
+    stdio: [input === undefined ? "ignore" : "pipe", "pipe", "ignore"],
     timeout: TMUX_TIMEOUT_MS,
   });
-  execFileSync(
-    "tmux",
-    ["paste-buffer", "-p", "-d", "-b", buffer, "-t", PEARL_SESSION, ";", "send-keys", "-t", PEARL_SESSION, "Enter"],
-    { stdio: "ignore", timeout: TMUX_TIMEOUT_MS },
-  );
+}
+
+const supervisorInput = {
+  session: PEARL_SESSION,
+  tmux: runTmux,
+  sleep: sleepSync,
+  log: (message) => console.warn(`[supervisor] ${message}`),
+};
+
+// Types into the supervisor's terminal, which pearl.js deliberately avoids
+// for driving her (a TUI can't be typed into blind). It is acceptable here
+// because the callers have just confirmed she is at an empty prompt, and the
+// text is a single sanitized line. Shared with the status notices below: see
+// lib/supervisor-input.js for how the line is submitted and checked.
+function deliverToSupervisor(message) {
+  if (!deliverLine(message, supervisorInput)) {
+    throw new Error("the supervisor's input box kept the message instead of submitting it");
+  }
 }
 
 const relayDeps = {
@@ -471,27 +480,34 @@ function connectionErrorNotice(job) {
   );
 }
 
-// The only server-to-supervisor channel is typing into her tmux pane (the
-// approach pearl-speak.js uses for voice), which is only safe at an empty,
-// framed chat prompt. Anywhere else (a dialog, a half-written draft, no
-// session) this declines and the caller retries on the next poll.
-function sendNoticeToSupervisor(text) {
-  try {
-    const pane = execFileSync("tmux", ["capture-pane", "-t", PEARL_SESSION, "-p"], {
-      encoding: "utf-8",
-      stdio: ["ignore", "pipe", "ignore"],
-      timeout: TMUX_TIMEOUT_MS,
-    });
-    if (!isAtChatPrompt(pane) || !chatPromptIsEmpty(pane)) return false;
+// The only server-to-supervisor channel that is safe to rely on is her tmux
+// pane, and only at an empty, framed chat prompt. Anywhere else (a dialog, a
+// half-written draft, no session) this declines, and so does a line the
+// prompt did not take (deliverLine clears it again); the caller retries on the
+// next poll. Claude Code's Monitor tool can wake an idle session from a file,
+// but it needs her to arm it, expires within 30 minutes and cannot confirm
+// anything arrived, which loses the retry and give-up behaviour below.
+//
+// deliverLine blocks this thread while it confirms (about 0.3s when the prompt
+// takes the line, about 2s when it refuses it), and the poll sends one notice
+// per session. A prompt that has just refused a line (hung, or not reading
+// input) is not about to take the next, so after a refusal no further delivery
+// is tried for a while: one wait per window instead of one per session per
+// poll. The skipped polls still count toward NOTICE_MAX_ATTEMPTS, so the give-up
+// is no later than before.
+const NOTICE_REFUSED_BACKOFF_MS = 15_000;
+let noticeRetryAfter = 0;
 
-    // One tmux invocation (`;` separates commands) so a failure cannot leave
-    // the text typed without the Enter.
-    execFileSync(
-      "tmux",
-      ["send-keys", "-t", PEARL_SESSION, "-l", text, ";", "send-keys", "-t", PEARL_SESSION, "Enter"],
-      { stdio: "ignore", timeout: TMUX_TIMEOUT_MS },
-    );
-    return true;
+function sendNoticeToSupervisor(text) {
+  // A backoff longer than the window means the clock moved back; ignore it.
+  const backoff = noticeRetryAfter - Date.now();
+  if (backoff > 0 && backoff <= NOTICE_REFUSED_BACKOFF_MS) return false;
+  try {
+    const pane = runTmux(["capture-pane", "-t", PEARL_SESSION, "-p"]);
+    if (!isAtChatPrompt(pane) || !chatPromptIsEmpty(pane)) return false;
+    if (deliverLine(text, supervisorInput)) return true;
+    noticeRetryAfter = Date.now() + NOTICE_REFUSED_BACKOFF_MS;
+    return false;
   } catch {
     return false;
   }
@@ -1170,10 +1186,12 @@ export const __test__ = {
   syncJobsFromTmux,
   supervisorState,
   deliverToSupervisor,
+  supervisorInput,
   persistRelay,
   claimRelay,
   relayClaimPath,
   tryRelay,
   NOTICE_MAX_ATTEMPTS,
+  NOTICE_REFUSED_BACKOFF_MS,
   LIVE_STATUSES,
 };

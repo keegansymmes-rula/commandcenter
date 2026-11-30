@@ -3,6 +3,7 @@ import {
   CONNECTION_ERROR_TEXT,
   chatPromptIsEmpty,
   endsInConnectionError,
+  inputBoxText,
   isAtChatPrompt,
 } from "../api/lib/pane.js";
 
@@ -274,6 +275,38 @@ describe("chatPromptIsEmpty", () => {
   it("is false when a draft has text only on a continuation row", () => {
     const text = [BORDER, "❯", "  text on the second row", BORDER].join("\n");
     expect(chatPromptIsEmpty(text)).toBe(false);
+  });
+});
+
+describe("inputBoxText", () => {
+  it("is empty for an empty prompt", () => {
+    expect(inputBoxText(inputBox().join("\n"))).toBe("");
+  });
+
+  it("returns what is typed after the cursor", () => {
+    expect(inputBoxText(inputBox("half a thou").join("\n"))).toBe("half a thou");
+  });
+
+  it("joins continuation rows of a wrapped line", () => {
+    const text = [BORDER, "❯ first row", "  second row", BORDER].join("\n");
+    expect(inputBoxText(text)).toBe("first row second row");
+  });
+
+  it("is null when there is no framed prompt, such as a dialog", () => {
+    expect(inputBoxText("Do you want to proceed?\n❯ 1. Yes\n  2. No")).toBeNull();
+  });
+
+  it("reads a box taller than the guards treat as an input box, so a long wrapped line is still seen", () => {
+    const rows = Array.from({ length: 30 }, (_, i) => `row${i}`);
+    const text = [BORDER, `❯ ${rows[0]}`, ...rows.slice(1).map((row) => `  ${row}`), BORDER].join("\n");
+    expect(inputBoxText(text)).toBe(rows.join(" "));
+    expect(chatPromptIsEmpty(text)).toBe(false);
+    expect(isAtChatPrompt(text)).toBe(false);
+  });
+
+  it("reads the box under the conversation, not an earlier submitted message", () => {
+    const text = pane("❯ an earlier message", "⏺ ok");
+    expect(inputBoxText(text)).toBe("");
   });
 });
 

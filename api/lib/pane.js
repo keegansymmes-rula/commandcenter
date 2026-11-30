@@ -12,10 +12,10 @@ const MAX_INPUT_ROWS = 12;
 // next `─` border below (continuation rows of a long draft sit in between).
 // A bare `❯ 1. Yes` menu cursor (a permission dialog) has no borders, so it
 // is not an input box. Returns the border and prompt indices, or null.
-function inputBlock(lines) {
+function inputBlock(lines, maxRows = MAX_INPUT_ROWS) {
   const prompt = lines.findLastIndex((line) => line.startsWith("❯"));
   if (prompt <= 0 || !isBorder(lines[prompt - 1])) return null;
-  for (let i = prompt + 1; i < lines.length && i <= prompt + MAX_INPUT_ROWS + 1; i += 1) {
+  for (let i = prompt + 1; i < lines.length && i <= prompt + maxRows + 1; i += 1) {
     if (isBorder(lines[i])) return { top: prompt - 1, prompt, bottom: i };
   }
   return null;
@@ -37,6 +37,23 @@ export function chatPromptIsEmpty(paneText) {
   if (block === null) return false;
   if (lines[block.prompt].slice(1).trim() !== "") return false;
   return lines.slice(block.prompt + 1, block.bottom).every((line) => line.trim() === "");
+}
+
+// A line of up to 1000 characters wraps onto this many rows in a very narrow
+// terminal. The guards above keep the smaller limit: a box that tall is a draft
+// nobody should type into, but reading back what we pasted has to see all of it.
+const MAX_READBACK_ROWS = 60;
+
+// What is typed in the framed input box, rows joined with spaces (a long line
+// wraps onto continuation rows), or null when there is no input box on screen.
+export function inputBoxText(paneText) {
+  const lines = paneText.split("\n");
+  const block = inputBlock(lines, MAX_READBACK_ROWS);
+  if (block === null) return null;
+  return [lines[block.prompt].slice(1), ...lines.slice(block.prompt + 1, block.bottom)]
+    .map((line) => line.trim())
+    .filter((line) => line !== "")
+    .join(" ");
 }
 
 export const CONNECTION_ERROR_TEXT = "API Error: Connection lost mid-response";
