@@ -487,11 +487,27 @@ function connectionErrorNotice(job) {
 // next poll. Claude Code's Monitor tool can wake an idle session from a file,
 // but it needs her to arm it, expires within 30 minutes and cannot confirm
 // anything arrived, which loses the retry and give-up behaviour below.
+//
+// deliverLine blocks this thread while it confirms (about 0.3s when the prompt
+// takes the line, about 2s when it refuses it), and the poll sends one notice
+// per session. A prompt that has just refused a line (hung, or not reading
+// input) is not about to take the next, so after a refusal no further delivery
+// is tried for a while: one wait per window instead of one per session per
+// poll. The skipped polls still count toward NOTICE_MAX_ATTEMPTS, so the give-up
+// is no later than before.
+const NOTICE_REFUSED_BACKOFF_MS = 15_000;
+let noticeRetryAfter = 0;
+
 function sendNoticeToSupervisor(text) {
+  // A backoff longer than the window means the clock moved back; ignore it.
+  const backoff = noticeRetryAfter - Date.now();
+  if (backoff > 0 && backoff <= NOTICE_REFUSED_BACKOFF_MS) return false;
   try {
     const pane = runTmux(["capture-pane", "-t", PEARL_SESSION, "-p"]);
     if (!isAtChatPrompt(pane) || !chatPromptIsEmpty(pane)) return false;
-    return deliverLine(text, supervisorInput);
+    if (deliverLine(text, supervisorInput)) return true;
+    noticeRetryAfter = Date.now() + NOTICE_REFUSED_BACKOFF_MS;
+    return false;
   } catch {
     return false;
   }
@@ -1176,5 +1192,6 @@ export const __test__ = {
   relayClaimPath,
   tryRelay,
   NOTICE_MAX_ATTEMPTS,
+  NOTICE_REFUSED_BACKOFF_MS,
   LIVE_STATUSES,
 };

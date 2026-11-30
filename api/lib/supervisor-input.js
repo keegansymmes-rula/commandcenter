@@ -17,13 +17,15 @@
 import { inputBoxText } from "./pane.js";
 
 // A line is one plain row: a newline would submit half of it, and an ESC could
-// carry a bracketed-paste end marker. Longer text is collapsed by the TUI into
-// a `[Pasted text #1]` placeholder, which can no longer be compared with it.
-const MAX_LINE_CHARS = 1000;
+// carry a bracketed-paste end marker. Claude Code shows a paste of up to 800
+// characters in full and collapses 801 and more into a `[Pasted text #N]`
+// placeholder (measured, 801 is the first length that collapses), which can no
+// longer be compared with the line and cannot be told from a paste of the
+// user's own. Keeping every line within the limit means a placeholder in the
+// box is never ours, so it is never cleared. The longest line the server builds
+// (a relay of a long title and message) is about 750.
+export const MAX_LINE_CHARS = 800;
 const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/;
-// The whole box must be the placeholder: one followed by the user's own text
-// is a draft, and clearing it would delete that text.
-const PASTE_PLACEHOLDER = /^\[Pasted text #\d+(?: \+\d+ lines?)?\]$/;
 
 // Waits between looks at the screen. Measured in the same scratch session: the
 // pasted text is drawn within ~60ms and submitted by ~100ms, but the very first
@@ -44,17 +46,14 @@ function occurrences(flatPane, flatMessage) {
   return flatPane.split(flatMessage).length - 1;
 }
 
-// "stuck": our text is still in the input box (the whole box, or its collapsed
-// placeholder). "submitted": the box no longer holds it and the whole line is
-// on screen more times than before the paste, so an earlier copy of the same
-// line (or one that shares its opening words, like every relay) cannot confirm
-// this one. "unclear": neither, e.g. the first frame has not been drawn, or the
-// conversation has scrolled past it.
+// "stuck": our text is, exactly, all that is in the input box. "submitted": the
+// box no longer holds it and the whole line is on screen more times than before
+// the paste, so an earlier copy of the same line (or one that shares its opening
+// words, like every relay) cannot confirm this one. "unclear": neither, e.g. the
+// first frame has not been drawn, or the conversation has scrolled past it.
 function classify(pane, flatMessage, baseline) {
   const boxText = inputBoxText(pane);
-  if (boxText !== null && (squash(boxText) === flatMessage || PASTE_PLACEHOLDER.test(boxText.trim()))) {
-    return "stuck";
-  }
+  if (boxText !== null && squash(boxText) === flatMessage) return "stuck";
   return occurrences(squash(pane), flatMessage) > baseline ? "submitted" : "unclear";
 }
 

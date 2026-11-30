@@ -171,14 +171,21 @@ paste and swallows the Enter that follows in the same burst, so a ~350-character
 notice sat unsent in her input box. Afterwards the sender looks at the screen
 again. If the line is still in the input box it presses Ctrl+C, only when the
 box holds exactly that line (a draft the user has typed is never cleared), and
-counts the delivery as failed: a notice then retries on the next poll, up to
+counts the delivery as failed: a notice then retries on a later poll, up to
 the usual give-up, and a relay is marked `failed`. A line that was taken but
 cannot be confirmed (the check itself failed) counts as delivered, so nothing
-is sent twice. The terminal is used because it is the route the server can
-confirm. Claude Code's documented push route (Channels, a research preview)
-needs an MCP server, and a `Monitor` tail of a file can wake an idle session but
-needs her to arm it, lapses within 30 minutes and cannot report that anything
-arrived.
+is sent twice. A line is at most 800 characters: Claude Code shows a paste of
+up to 800 in full and collapses longer ones into a `[Pasted text #N]`
+placeholder, which can't be compared with the line or told from the user's own
+paste. The check blocks the API's thread for about 0.3 s when the prompt takes
+the line and about 2 s when it refuses it, so after a refusal notices wait 15 s
+before trying again, rather than every session's notice paying that wait on
+every poll (skipped polls still count toward the give-up).
+
+The terminal is used because it is the route the server can confirm. Claude
+Code's documented push route (Channels, a research preview) needs an MCP
+server, and a `Monitor` tail of a file can wake an idle session but needs her to
+arm it, lapses within 30 minutes and cannot report that anything arrived.
 
 ## Brain View
 

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { deliverLine } from "../api/lib/supervisor-input.js";
+import { buildRelayMessage } from "../api/lib/report-relay.js";
+import { MAX_LINE_CHARS, deliverLine } from "../api/lib/supervisor-input.js";
 
 const BORDER = "─".repeat(60);
 const SESSION = "scratch-sup";
@@ -120,15 +121,6 @@ describe("deliverLine", () => {
       expect(clears(calls)).toHaveLength(0);
     });
 
-    it.each(["[Pasted text #1]", "[Pasted text #2 +3 lines]"])(
-      "recognizes the collapsed %s placeholder as the line",
-      (label) => {
-        const { deps, calls } = setup([screen({ rows: [label] })]);
-        expect(deliverLine(MESSAGE, deps)).toBe(false);
-        expect(clears(calls)).toHaveLength(1);
-      },
-    );
-
     it("reads a line that wraps over more rows than the prompt guards accept", () => {
       // 8 characters per row is 30+ rows, well past the 12 the guards allow.
       const rows = [];
@@ -167,14 +159,18 @@ describe("deliverLine", () => {
       expect(clears(calls)).toHaveLength(0);
     });
 
-    it.each(["[Pasted text #1] and my own unsent words", "my words [Pasted text #1]", "[Pasted text #1]x"])(
-      "is never cleared when a placeholder is mixed with the user's text: %s",
-      (typed) => {
-        const { deps, calls } = setup([screen({ rows: [typed] })]);
-        deliverLine(MESSAGE, deps);
-        expect(clears(calls)).toHaveLength(0);
-      },
-    );
+    // A line within the length cap is always shown in full, so a collapsed
+    // paste in the box is the user's own and is left alone.
+    it.each([
+      "[Pasted text #1]",
+      "[Pasted text #2 +3 lines]",
+      "[Pasted text #1] and my own unsent words",
+      "my words [Pasted text #1]",
+    ])("is never cleared when it is a paste placeholder, alone or mixed with the user's text: %s", (typed) => {
+      const { deps, calls } = setup([screen({ rows: [typed] })]);
+      deliverLine(MESSAGE, deps);
+      expect(clears(calls)).toHaveLength(0);
+    });
   });
 
   describe("telling this line from an earlier one on screen", () => {
@@ -257,11 +253,27 @@ describe("deliverLine", () => {
       ["an escape, which could carry a paste end marker", "text\u001b[201~more"],
       ["a Unicode control character", "text\u0085more"],
       ["an empty line", ""],
-      ["a line too long to stay readable in the box", "x".repeat(1001)],
+      ["a line long enough for Claude Code to collapse it into a placeholder", "x".repeat(MAX_LINE_CHARS + 1)],
     ])("rejects %s without calling tmux", (_label, line) => {
       const { deps, calls } = setup([empty]);
       expect(() => deliverLine(line, deps)).toThrow(/one plain row/);
       expect(calls).toHaveLength(0);
+    });
+
+    it("accepts a line of exactly the longest length Claude Code shows in full", () => {
+      expect(MAX_LINE_CHARS).toBe(800);
+      const line = `[cc-notice] ${"y".repeat(MAX_LINE_CHARS - 12)}`;
+      const { deps } = setup([screen({ transcript: [`❯ ${line}`] })]);
+      expect(deliverLine(line, deps)).toBe(true);
+    });
+
+    it("fits the longest report relay the server builds", () => {
+      const relay = buildRelayMessage({
+        jobId: "abcdef12-3456-7890-abcd-ef1234567890",
+        title: `${"T".repeat(300)} "quoted"`,
+        text: `${"word ".repeat(600)}${"é\u{1F600}".repeat(300)}`,
+      });
+      expect(relay.length).toBeLessThanOrEqual(MAX_LINE_CHARS);
     });
 
     it("rejects a non-string", () => {

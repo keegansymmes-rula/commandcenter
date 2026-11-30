@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { serializeJob, __test__ } from "../api/run-command.js";
 import { NOTICE_TAG } from "../api/lib/pearl-session.js";
+import { MAX_LINE_CHARS } from "../api/lib/supervisor-input.js";
 
 const {
   truncate,
@@ -703,9 +704,43 @@ describe("connection_error status and supervisor notice", () => {
     expect(job.noticeDone).toBeFalsy();
     expect(job.noticeAttempts).toBe(1);
 
+    // The prompt just refused a line: the next poll waits instead of trying
+    // again at once, but still counts the attempt.
+    t.pollRunningJobs();
+    expect(sent).toHaveLength(1);
+    expect(job.noticeAttempts).toBe(2);
+
+    vi.setSystemTime(Date.now() + t.NOTICE_REFUSED_BACKOFF_MS + 1);
     t.pollRunningJobs();
     expect(sent).toHaveLength(2);
     expect(job.noticeDone).toBe(true);
+    warn.mockRestore();
+  });
+
+  // The prompt that refuses one line is not about to take the next. Without the
+  // backoff each session's notice would wait out its own settle window.
+  it("tries one refused notice per backoff window, not one per session per poll", async () => {
+    const t = await load();
+    for (let i = 0; i < 5; i += 1) addJob(t);
+    const real = t.supervisorInput.tmux;
+    t.supervisorInput.tmux = (args, options) => {
+      if (args[0] === "send-keys") {
+        supervisorPane = box();
+        return "";
+      }
+      const result = real(args, options);
+      if (args[0] === "paste-buffer") supervisorPane = box(sent[sent.length - 1].text);
+      return result;
+    };
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    jobPane = erroredPane;
+    t.pollRunningJobs();
+    t.pollRunningJobs();
+    expect(sent).toHaveLength(1);
+
+    vi.setSystemTime(Date.now() + t.NOTICE_REFUSED_BACKOFF_MS + 1);
+    t.pollRunningJobs();
+    expect(sent).toHaveLength(2);
     warn.mockRestore();
   });
 
@@ -724,10 +759,36 @@ describe("connection_error status and supervisor notice", () => {
     };
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     jobPane = erroredPane;
-    for (let i = 0; i < t.NOTICE_MAX_ATTEMPTS + 5; i += 1) t.pollRunningJobs();
+    // Every poll is past the backoff, so each attempt really tries.
+    for (let i = 0; i < t.NOTICE_MAX_ATTEMPTS + 5; i += 1) {
+      vi.setSystemTime(Date.now() + t.NOTICE_REFUSED_BACKOFF_MS + 1);
+      t.pollRunningJobs();
+    }
 
     expect(sent).toHaveLength(t.NOTICE_MAX_ATTEMPTS);
     expect(job.noticeDone).toBe(true);
+    warn.mockRestore();
+  });
+
+  it("still gives up on schedule when the backoff skips most of the polls", async () => {
+    const t = await load();
+    const job = addJob(t);
+    const real = t.supervisorInput.tmux;
+    t.supervisorInput.tmux = (args, options) => {
+      if (args[0] === "send-keys") {
+        supervisorPane = box();
+        return "";
+      }
+      const result = real(args, options);
+      if (args[0] === "paste-buffer") supervisorPane = box(sent[sent.length - 1].text);
+      return result;
+    };
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    jobPane = erroredPane;
+    for (let i = 0; i < t.NOTICE_MAX_ATTEMPTS; i += 1) t.pollRunningJobs();
+
+    expect(job.noticeDone).toBe(true);
+    expect(sent.length).toBeLessThan(t.NOTICE_MAX_ATTEMPTS);
     warn.mockRestore();
   });
 
@@ -1264,6 +1325,16 @@ describe("supervisor notice for a session waiting on a reply", () => {
     t.pollRunningJobs();
     t.pollRunningJobs();
     expect(sent).toHaveLength(1);
+  });
+
+  // A line past this length is collapsed by Claude Code into a placeholder and
+  // refused by deliverLine, so no notice could ever be delivered.
+  it("keeps the longest notice lines within what the supervisor's prompt shows in full", async () => {
+    const t = await load();
+    const batch = Array.from({ length: 25 }, () => ({ id: `nq-${randomUUID()}`, ticketKey: "PROJECT-12345" }));
+    expect(t.questionNotice(batch).length).toBeLessThanOrEqual(MAX_LINE_CHARS);
+    const job = { id: `cerr-${randomUUID()}`, ticketKey: "PROJECT-12345" };
+    expect(t.connectionErrorNotice(job).length).toBeLessThanOrEqual(MAX_LINE_CHARS);
   });
 
   it("folds a batch of 25 sessions into one line that names only a few", async () => {
