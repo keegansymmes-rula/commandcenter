@@ -296,6 +296,14 @@ describe("inputBoxText", () => {
     expect(inputBoxText("Do you want to proceed?\n❯ 1. Yes\n  2. No")).toBeNull();
   });
 
+  it("reads a box taller than the guards treat as an input box, so a long wrapped line is still seen", () => {
+    const rows = Array.from({ length: 30 }, (_, i) => `row${i}`);
+    const text = [BORDER, `❯ ${rows[0]}`, ...rows.slice(1).map((row) => `  ${row}`), BORDER].join("\n");
+    expect(inputBoxText(text)).toBe(rows.join(" "));
+    expect(chatPromptIsEmpty(text)).toBe(false);
+    expect(isAtChatPrompt(text)).toBe(false);
+  });
+
   it("reads the box under the conversation, not an earlier submitted message", () => {
     const text = pane("❯ an earlier message", "⏺ ok");
     expect(inputBoxText(text)).toBe("");

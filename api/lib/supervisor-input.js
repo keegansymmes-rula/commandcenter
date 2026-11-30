@@ -21,7 +21,9 @@ import { inputBoxText } from "./pane.js";
 // a `[Pasted text #1]` placeholder, which can no longer be compared with it.
 const MAX_LINE_CHARS = 1000;
 const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/;
-const PASTE_PLACEHOLDER = /^\[Pasted text #\d+/;
+// The whole box must be the placeholder: one followed by the user's own text
+// is a draft, and clearing it would delete that text.
+const PASTE_PLACEHOLDER = /^\[Pasted text #\d+(?: \+\d+ lines?)?\]$/;
 
 // Waits between looks at the screen. Measured in the same scratch session: the
 // pasted text is drawn within ~60ms and submitted by ~100ms, but the very first
@@ -38,31 +40,41 @@ export function sleepSync(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
-// "stuck": our text is still in the input box (the whole box, or its collapsed
-// placeholder). "submitted": the box no longer holds it and it shows above in
-// the conversation. "unclear": neither, e.g. the first frame has not been drawn,
-// or the conversation has scrolled past it.
-function classify(pane, message) {
-  const boxText = inputBoxText(pane);
-  if (boxText !== null && (squash(boxText) === squash(message) || PASTE_PLACEHOLDER.test(boxText))) {
-    return "stuck";
-  }
-  return squash(pane).includes(squash(message).slice(0, 40)) ? "submitted" : "unclear";
+function occurrences(flatPane, flatMessage) {
+  return flatPane.split(flatMessage).length - 1;
 }
 
-function look(message, { session, tmux }) {
-  return classify(tmux(["capture-pane", "-t", session, "-p"]), message);
+// "stuck": our text is still in the input box (the whole box, or its collapsed
+// placeholder). "submitted": the box no longer holds it and the whole line is
+// on screen more times than before the paste, so an earlier copy of the same
+// line (or one that shares its opening words, like every relay) cannot confirm
+// this one. "unclear": neither, e.g. the first frame has not been drawn, or the
+// conversation has scrolled past it.
+function classify(pane, flatMessage, baseline) {
+  const boxText = inputBoxText(pane);
+  if (boxText !== null && (squash(boxText) === flatMessage || PASTE_PLACEHOLDER.test(boxText.trim()))) {
+    return "stuck";
+  }
+  return occurrences(squash(pane), flatMessage) > baseline ? "submitted" : "unclear";
+}
+
+function look(flatMessage, baseline, { session, tmux }) {
+  return classify(tmux(["capture-pane", "-t", session, "-p"]), flatMessage, baseline);
 }
 
 // Ctrl+C empties a non-empty input box (an empty one it only arms an exit, which
 // is why this runs only after a look found our text there). Anything that is not
 // exactly our text, such as a draft the user started in the meantime, is left
-// alone, so a clear never removes more than was typed.
-function clearOurText(message, deps) {
-  if (look(message, deps) !== "stuck") return;
+// alone, so a clear never removes more than was typed. Returns true when the
+// look just before the clear shows the line was taken after all, so the caller
+// does not report a submitted line as undelivered.
+function clearOurText(flatMessage, baseline, deps) {
+  if (look(flatMessage, baseline, deps) !== "stuck") return true;
+  deps.log?.("supervisor input: the line stayed in the input box, so it was cleared and counts as not delivered");
   deps.tmux(["send-keys", "-t", deps.session, "C-c"]);
   deps.sleep(AFTER_CLEAR_WAIT_MS);
-  if (look(message, deps) === "stuck") deps.log?.("supervisor input: could not clear the undelivered line");
+  if (look(flatMessage, baseline, deps) === "stuck") deps.log?.("supervisor input: could not clear the undelivered line");
+  return false;
 }
 
 // Returns true once the TUI has taken the line, false when it was left in the
@@ -73,6 +85,9 @@ export function deliverLine(message, deps) {
   if (typeof message !== "string" || message === "" || message.length > MAX_LINE_CHARS || CONTROL_CHARS.test(message)) {
     throw new Error(`a supervisor line must be one plain row of 1-${MAX_LINE_CHARS} characters`);
   }
+  const flatMessage = squash(message);
+  // Before anything is sent, so a failure here sends nothing.
+  const baseline = occurrences(squash(tmux(["capture-pane", "-t", session, "-p"])), flatMessage);
 
   const buffer = `ccsupervisor-${process.pid}`;
   tmux(["load-buffer", "-b", buffer, "-"], { input: message });
@@ -88,7 +103,7 @@ export function deliverLine(message, deps) {
       // Already gone.
     }
     try {
-      clearOurText(message, deps);
+      clearOurText(flatMessage, baseline, deps);
     } catch {
       // The session itself is probably what failed; the original error says so.
     }
@@ -99,7 +114,7 @@ export function deliverLine(message, deps) {
   for (const wait of SETTLE_WAITS_MS) {
     sleep(wait);
     try {
-      state = look(message, deps);
+      state = look(flatMessage, baseline, deps);
     } catch (err) {
       // The line went in; only the check failed. Resending could double it.
       deps.log?.(`supervisor input: could not confirm delivery: ${err.message}`);
@@ -109,7 +124,5 @@ export function deliverLine(message, deps) {
   }
   if (state !== "stuck") return true;
 
-  deps.log?.("supervisor input: the line stayed in the input box, so it was cleared and counts as not delivered");
-  clearOurText(message, deps);
-  return false;
+  return clearOurText(flatMessage, baseline, deps);
 }
